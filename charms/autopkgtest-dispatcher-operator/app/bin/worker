@@ -68,6 +68,8 @@ SUCCESS_CODES = (0, 2, 8)
 
 KEYS_FOR_ADDITIONAL_PARAMS = ["all-proposed", "testname"]
 
+HTTP_TIMEOUT = 60
+
 
 def term_handler(signum, frame):
     """SIGTERM handler, for clean exit after current test."""
@@ -863,13 +865,11 @@ def request(channel, method, properties, body):
                     sleep_time = 10
                     for retry in reversed(range(5)):
                         try:
-                            # swift_con.put_object() is missing the name kwarg
-                            swiftclient.put_object(
-                                swift_con.url,
-                                token=swift_con.token,
-                                container=container,
-                                name=os.path.join(swift_dir, f),
-                                contents=fd,
+                            fd.seek(0)
+                            swift_con.put_object(
+                                container,
+                                os.path.join(swift_dir, f),
+                                fd,
                                 content_type=content_type,
                                 headers=headers,
                                 content_length=os.path.getsize(path),
@@ -1093,6 +1093,8 @@ def main():
                 "user_domain_name": os.environ["SWIFT_USER_DOMAIN_NAME"],
             },
             "auth_version": "3",
+            "retries": 1,
+            "timeout": HTTP_TIMEOUT,
         }
 
         # ensure that we can connect to swift
