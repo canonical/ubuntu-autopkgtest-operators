@@ -1108,13 +1108,16 @@ def main():
     logging.info("Waiting for and processing AMQP requests")
     try:
         for q in itertools.cycle(queues):
-            remote_responsive = probe_lxd_remote(remote)
             if exit_requested is not None:
                 break
-            if not remote_responsive:
-                sys.exit(1)
             method, properties, body = channel.basic_get(q)
             if method:
+                remote_responsive = probe_lxd_remote(remote)
+                if exit_requested is not None:
+                    break
+                if not remote_responsive:
+                    channel.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
+                    sys.exit(1)
                 request(channel, method, properties, body)
             if exit_requested is not None:
                 break
