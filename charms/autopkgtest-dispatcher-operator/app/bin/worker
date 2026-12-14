@@ -1106,6 +1106,7 @@ def main():
 
     # process queues forever
     logging.info("Waiting for and processing AMQP requests")
+    empty_polls = 0
     try:
         for q in itertools.cycle(queues):
             if exit_requested is not None:
@@ -1119,9 +1120,14 @@ def main():
                     channel.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
                     sys.exit(1)
                 request(channel, method, properties, body)
+                empty_polls = 0
+            else:
+                empty_polls += 1
             if exit_requested is not None:
                 break
-            time.sleep(2)
+            # Only delay polls after a full round of empty queues.
+            if empty_polls >= len(queues):
+                time.sleep(2)
     except OSError:
         if exit_requested is None:
             raise
