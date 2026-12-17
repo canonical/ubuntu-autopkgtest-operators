@@ -163,7 +163,7 @@ def install(autopkgtest_branch, releases, juju_unit_name):
     logger.info("installing packages")
     apt.add_package(DEB_DEPENDENCIES)
     for needed_snap in SNAP_DEPENDENCIES:
-        snap.add(needed_snap["name"], channel=needed_snap["channel"])
+        snap.ensure_installed(needed_snap["name"], channel=needed_snap["channel"])
 
     # Remove fwupd and reset state of its refresh service, so it won't
     # make the system degraded.
