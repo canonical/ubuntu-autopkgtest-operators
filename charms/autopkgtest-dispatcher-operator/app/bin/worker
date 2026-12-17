@@ -840,7 +840,7 @@ def request(channel, method, properties, body):
                             "newly created container %s does not exist yet, continuing poll",
                             container,
                         )
-                        time.sleep(1)
+                        amqp_con.sleep(1)
                         timeout -= 1
                 else:
                     logging.error(
@@ -850,6 +850,7 @@ def request(channel, method, properties, body):
                     sys.exit(1)
 
             for f in os.listdir(out_dir):
+                amqp_con.process_data_events()
                 path = os.path.join(out_dir, f)
                 with open(path, "rb") as fd:
                     if path.endswith("log.gz"):
@@ -877,7 +878,7 @@ def request(channel, method, properties, body):
                                 logging.info(
                                     f"Failed to upload {path} to swift ({str(e)}), retrying in {sleep_time} seconds..."
                                 )
-                                time.sleep(sleep_time)
+                                amqp_con.sleep(sleep_time)
                                 sleep_time *= 2
                                 continue
 
@@ -952,7 +953,9 @@ def amqp_connect(cfg):
                 username=os.environ["RABBIT_USER"],
                 password=os.environ["RABBIT_PASSWORD"],
             ),
-            heartbeat=0,
+            # Use a generous timeout because pika cannot send heartbeats during
+            # blocking operations like swift uploads or subprocess commands.
+            heartbeat=900,
         ),
     )
     return amqp_con
