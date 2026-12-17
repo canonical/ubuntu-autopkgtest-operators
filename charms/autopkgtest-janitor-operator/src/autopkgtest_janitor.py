@@ -313,7 +313,7 @@ def install(autopkgtest_branch):
 
     logger.info("installing snaps")
     for dep in SNAP_DEPENDENCIES:
-        snap.add(dep["name"], channel=dep["channel"])
+        snap.ensure_installed(dep["name"], channel=dep["channel"], update=False)
 
     logger.info("creating directories")
     CONF_DIRECTORY.mkdir(exist_ok=True)
