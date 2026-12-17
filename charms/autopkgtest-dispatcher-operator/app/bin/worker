@@ -733,9 +733,6 @@ def request(channel, method, properties, body):
         if private:
             container = f"private-{container}"
 
-        logging.info(f"Acknowledging request {body}")
-        channel.basic_ack(delivery_tag=method.delivery_tag)
-
         # run autopkgtest
         if not dont_run:
             global running_test
@@ -923,11 +920,15 @@ def request(channel, method, properties, body):
         exchange=complete_exchange_name,
         routing_key="",
         body=complete_msg,
+        mandatory=True,
         properties=pika.BasicProperties(
             delivery_mode=pika.spec.PERSISTENT_DELIVERY_MODE,
         ),
     )
     complete_amqp.close()
+
+    logging.info("Acknowledging request for %s", pkgname)
+    channel.basic_ack(delivery_tag=method.delivery_tag)
 
     running_test = False
 
