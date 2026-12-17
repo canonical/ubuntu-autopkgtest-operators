@@ -28,6 +28,7 @@ AUTOPKGTEST_PACKAGE_CONFIGS_LOCATION = Path(
 DEB_DEPENDENCIES = [
     "python3-pika",
     "python3-swiftclient",
+    "python3-urllib3",
     # autopkgtest dependencies
     "apt-utils",
     "autodep8",
