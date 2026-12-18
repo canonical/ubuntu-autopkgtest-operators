@@ -82,7 +82,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: canonical/charming-actions/upload-charm@1753e0803f70445132e92acd45c905aba6473225  # 2.7.0
+      - id: upload-charm
+        uses: canonical/charming-actions/upload-charm@1753e0803f70445132e92acd45c905aba6473225  # 2.7.0
         with:
           credentials: ${{ secrets.CHARMHUB_TOKEN }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -90,3 +91,11 @@ jobs:
           channel: latest/edge
           upload-image: 'false'
           github-tag: 'false'
+
+      - name: Show Charmcraft logs on failure
+        if: failure() && steps.upload-charm.outcome == 'failure'
+        run: |
+          log_dir=/root/.local/state/charmcraft/log
+          if sudo test -d "$log_dir"; then
+            sudo find "$log_dir" -maxdepth 1 -type f -name '*.log' -exec cat {} +
+          fi
