@@ -17,6 +17,8 @@ parts:
   charm:
     plugin: charm
     source: .
+    charm-binary-python-packages:
+      - pydantic-core
   website:
     plugin: dump
     source: app
