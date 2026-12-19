@@ -2,7 +2,7 @@
 # autopkgtest cloud worker
 # Author: Martin Pitt <martin.pitt@ubuntu.com>
 #
-# Requirements: python3-pika python3-swiftclient
+# Requirements: python3-pika python3-swiftclient python3-urllib3
 # Requirements for running autopkgtest from git: python3-debian libdpkg-perl
 
 import argparse
@@ -21,11 +21,15 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, Future, wait
+from contextlib import closing
 
 import pika
 import swiftclient
 import systemd.journal
+from urllib3.exceptions import ProtocolError, ReadTimeoutError
 
 my_path = os.path.dirname(__file__)
 root_path = os.path.dirname(os.path.abspath(my_path))
@@ -35,10 +39,9 @@ cfg = None
 swift_creds = {}
 swift_upload = True
 exit_requested = None
-running_test = False
 status_exchange_name = "teststatus.fanout"
 complete_exchange_name = "testcomplete.fanout"
-amqp_con = None
+amqp = None
 systemd_logging_handler = systemd.journal.JournalHandler()
 hostname = socket.gethostname()
 
@@ -69,6 +72,136 @@ SUCCESS_CODES = (0, 2, 8)
 KEYS_FOR_ADDITIONAL_PARAMS = ["all-proposed", "testname"]
 
 HTTP_TIMEOUT = 60
+AMQP_HEARTBEAT = 60
+AMQP_TIMEOUT = 120
+SWIFT_UPLOAD_TIMEOUT = 900
+
+
+# There is no thread pooling here: each call spawns a dedicated thread. The
+# threads do run concurrently, but the caller still interacts synchronously by
+# waiting on the returned Future, which receives target's result or exception.
+def start_background(target, *args):
+    result = Future()
+
+    def run():
+        try:
+            result.set_result(target(*args))
+        except BaseException as e:
+            result.set_exception(e)
+
+    # A stuck I/O thread must not prevent the worker process from exiting.
+    threading.Thread(target=run, name=target.__name__, daemon=True).start()
+    return result
+
+
+# Class that practically holds the AMQP connection in a dedicated thread.
+# Pika does not allow a connection to be shared by multiple threads. Therefore,
+# start_background(self._run, ready) spawns a thread we will name TC that holds
+# the connection. TC passes a reference to that connection back through the
+# ready Future(), for the main thread to use with add_callback_threadsafe calls.
+class AmqpWorker:
+    def __init__(self):
+        # Ready receives the connection once amqp_connect() succeeds
+        ready = Future()
+
+        # self.stopped is the Future() returned by start_background, it'll
+        # receive the outcome of _run. Namely, either None if the connection is
+        # willingly closed, or the exception raised if amqp_connect fails or
+        # if process_data_events raises (lost connection, or a failing
+        # operation submitted through call()).
+        #
+        # self.stopped won't have anything until _run ends. On a sane
+        # connection, it won't happen unless the connection is willingly
+        # closed. If the process dies first, it never gets anything.
+        self.stopped = start_background(self._run, ready)
+
+        # See comments in wait_unless_disconnected for details, here the
+        # expectation is: _run succeeds to connect, ready gets a result,
+        # concurrent.futures.wait() returns as soon as it does, and
+        # self.connection is populated with ready.result(), namely the
+        # connection opened by amqp_connect()
+        self.connection = self.wait_unless_disconnected(
+            ready, AMQP_TIMEOUT, "connecting to AMQP"
+        )
+
+    @staticmethod
+    def _run(ready):
+        connection = amqp_connect()
+        ready.set_result(connection)
+        while connection.is_open:
+            connection.process_data_events(time_limit=None)
+
+    # Wait for result, unless TC ends first: there is no point waiting for
+    # anything once the AMQP connection is gone.
+    def wait_unless_disconnected(self, result, timeout, operation):
+        # If any of result or stopped is done, wait ends. If timeout is reached
+        # and none is done, wait ends, too.
+        done, _ = wait(
+            (result, self.stopped), timeout=timeout, return_when=FIRST_COMPLETED
+        )
+
+        # The first if is the normal cycle of operations
+        if result in done:
+            return result.result()
+
+        # That one only happens if TC ended before result got set, e.g. the
+        # connection was lost or the operation raised
+        if self.stopped in done:
+            self.stopped.result()
+            raise RuntimeError(f"AMQP thread stopped while {operation}")
+
+        # None is done, it's a timeout.
+        raise TimeoutError(f"Timed out after {timeout}s while {operation}")
+
+    # The core of amqp calls: runs operation on the connection in TC and waits
+    # for its result.
+    #
+    # Pika channels have no socket or loop of their own: their methods drive
+    # the I/O of the connection they belong to, so the TC-only rule applies to
+    # them too. That's why channel methods are passed as bound methods, e.g.
+    # amqp.call(channel.basic_ack, delivery_tag=...), instead of being called:
+    # nothing runs until TC invokes run(). The main thread may hold references
+    # to channels, and the arguments it evaluates are plain data, but it must
+    # never call a channel or connection method itself. That would mostly work,
+    # while racing TC on the socket from time to time. Code already running in
+    # TC, like amqp_queues_channel(), calls them directly.
+    #
+    # An exception raised by operation propagates out of process_data_events
+    # and ends TC, so the connection is lost. It lands in self.stopped, and
+    # wait_unless_disconnected() re-raises it to the caller.
+    def call(self, operation, *args, **kwargs):
+        result = Future()
+
+        # run() will be added as a callback. As we don't know when it will
+        # start, we allow for cancellation of result: if cancelled before it
+        # starts, operation is skipped. cancel won't work if it's called after
+        # the callback has started, it will silently return False.
+        #
+        # Note, this is added as a callback, so this will be in the end run by
+        # process_data_events, which lives in _run in TC. This means that if an
+        # exception is raised, it will resurface from _run() and therefore be
+        # processed properly by the set_exception in start_background
+        def run():
+            if result.set_running_or_notify_cancel():
+                result.set_result(operation(*args, **kwargs))
+
+        # If for any reason stopped was reached before we add the callback.
+        if self.stopped.done():
+            self.stopped.result()
+            raise RuntimeError("AMQP thread stopped")
+
+        # It can be racy if we are very unlucky and stopped is reached right
+        # after the previous if. It will be caught properly anyway: either
+        # add_callback_threadsafe raises on a closed connection, or
+        # wait_unless_disconnected() sees stopped done.
+        # This is Pika's only thread-safe connection method.
+        self.connection.add_callback_threadsafe(run)
+        try:
+            return self.wait_unless_disconnected(
+                result, AMQP_TIMEOUT, operation.__name__
+            )
+        finally:
+            result.cancel()
 
 
 def term_handler(signum, frame):
@@ -76,8 +209,6 @@ def term_handler(signum, frame):
     logging.info("Caught SIGTERM, requesting exit")
     global exit_requested
     exit_requested = 0
-    if not running_test and amqp_con is not None:
-        amqp_con.close()
 
 
 def hup_handler(signum, frame):
@@ -85,8 +216,6 @@ def hup_handler(signum, frame):
     logging.info("Caught SIGHUP, requesting restart")
     global exit_requested
     exit_requested = 10
-    if not running_test and amqp_con is not None:
-        amqp_con.close()
 
 
 def parse_args():
@@ -350,7 +479,8 @@ def send_status_info(
         }
     )
 
-    queue.basic_publish(
+    amqp.call(
+        queue.basic_publish,
         exchange=status_exchange_name,
         routing_key="",
         body=msg,
@@ -375,8 +505,9 @@ def call_autopkgtest(
     Return exit code.
     """
     # set up status AMQP exchange
-    status_amqp = amqp_con.channel()
-    status_amqp.exchange_declare(
+    status_amqp = amqp.call(amqp.connection.channel)
+    amqp.call(
+        status_amqp.exchange_declare,
         exchange=status_exchange_name,
         exchange_type="fanout",
     )
@@ -414,7 +545,7 @@ def call_autopkgtest(
         private=private,
     )
 
-    status_amqp.close()
+    amqp.call(status_amqp.close)
 
     return ret
 
@@ -430,6 +561,73 @@ def log_contents(out_dir):
     except OSError as e:
         logging.error(f"Could not read log file: {str(e)}")
         return ""
+
+
+def upload_results(out_dir, container, swift_dir, read_acl):
+    """Upload results using a connection owned by this thread."""
+    logging.info("Putting results into swift %s %s", container, swift_dir)
+    with closing(swiftclient.Connection(**swift_creds)) as swift_con:
+        try:
+            swift_con.get_container(container, limit=1)
+        except swiftclient.exceptions.ClientException:
+            logging.info("container %s does not exist, creating it", container)
+            swift_con.put_container(container, headers={"X-Container-Read": read_acl})
+            for _ in range(50):
+                try:
+                    swift_con.get_container(container, limit=1)
+                    logging.debug("newly created container %s exists now", container)
+                    break
+                except swiftclient.exceptions.ClientException:
+                    logging.debug(
+                        "newly created container %s does not exist yet, continuing poll",
+                        container,
+                    )
+                    time.sleep(1)
+            else:
+                raise TimeoutError(
+                    f"Timed out waiting for newly created container {container}"
+                )
+
+        # Upload result.tar last: clients use it to discover completed runs.
+        for f in sorted(os.listdir(out_dir), key=lambda name: name == "result.tar"):
+            path = os.path.join(out_dir, f)
+            with open(path, "rb") as fd:
+                if path.endswith("log.gz"):
+                    content_type = "text/plain; charset=UTF-8"
+                    headers = {"Content-Encoding": "gzip"}
+                else:
+                    content_type = None
+                    headers = None
+
+                sleep_time = 10
+                for retry in reversed(range(5)):
+                    try:
+                        fd.seek(0)
+                        swift_con.put_object(
+                            container,
+                            os.path.join(swift_dir, f),
+                            fd,
+                            content_type=content_type,
+                            headers=headers,
+                            content_length=os.path.getsize(path),
+                        )
+                        break
+                    except (
+                        swiftclient.exceptions.ClientException,
+                        OSError,
+                        ProtocolError,
+                        ReadTimeoutError,
+                    ) as e:
+                        if not retry:
+                            raise
+                        logging.info(
+                            "Failed to upload %s to swift (%s), retrying in %s seconds...",
+                            path,
+                            e,
+                            sleep_time,
+                        )
+                        time.sleep(sleep_time)
+                        sleep_time *= 2
 
 
 def request(channel, method, properties, body):
@@ -462,7 +660,8 @@ def request(channel, method, properties, body):
         body = body.decode()
     except UnicodeDecodeError as e:
         logging.error('Bad encoding in request "%s": %s', body, e)
-        channel.basic_reject(
+        amqp.call(
+            channel.basic_reject,
             delivery_tag=method.delivery_tag,
             requeue=False,
         )
@@ -478,14 +677,16 @@ def request(channel, method, properties, body):
             params = {}
     except (ValueError, IndexError) as e:
         logging.error('Received invalid request format "%s" (%s)', body, repr(e))
-        channel.basic_reject(
+        amqp.call(
+            channel.basic_reject,
             delivery_tag=method.delivery_tag,
             requeue=False,
         )
         return
     if not re.match("[a-zA-Z0-9.+-]+$", pkgname):
         logging.error('Request contains invalid package name, dropping: "%s"', body)
-        channel.basic_reject(
+        amqp.call(
+            channel.basic_reject,
             delivery_tag=method.delivery_tag,
             requeue=False,
         )
@@ -613,7 +814,8 @@ def request(channel, method, properties, body):
                     logging.error(
                         "Invalid PPA specification, must be [user:token@]lpuser/ppa_name[:fingerprint]"
                     )
-                    channel.basic_reject(
+                    amqp.call(
+                        channel.basic_reject,
                         delivery_tag=method.delivery_tag,
                         requeue=False,
                     )
@@ -724,7 +926,8 @@ def request(channel, method, properties, body):
             logging.error(
                 "Private autopkgtest run detected but no swiftuser identity provided."
             )
-            channel.basic_reject(
+            amqp.call(
+                channel.basic_reject,
                 delivery_tag=method.delivery_tag,
                 requeue=False,
             )
@@ -735,8 +938,6 @@ def request(channel, method, properties, body):
 
         # run autopkgtest
         if not dont_run:
-            global running_test
-            running_test = True
             start_time = time.time()
             logging.info("Running %s", " ".join(argv))
             code = call_autopkgtest(
@@ -801,101 +1002,38 @@ def request(channel, method, properties, body):
             prefix = pkgname[0]
         swift_dir = os.path.join(release, architecture, prefix, pkgname, run_id)
 
-        global swift_upload
         if swift_upload:
-            # publish results into swift
-            logging.info("Putting results into swift %s %s", container, swift_dir)
-
-            # create it if it does not exist yet
-            swift_con = swiftclient.Connection(**swift_creds)
-            try:
-                swift_con.get_container(container, limit=1)
-            except swiftclient.exceptions.ClientException:
-                logging.info("container %s does not exist, creating it", container)
-                if private:
-                    # private result, share only with swiftuser
-                    swift_con.put_container(
-                        container,
-                        headers={
-                            "X-Container-Read": "*:{}".format(params["swiftuser"])
-                        },
-                    )
-                else:
-                    # make it publicly readable
-                    swift_con.put_container(
-                        container,
-                        headers={"X-Container-Read": ".rlistings,.r:*"},
-                    )
-                # wait until it exists
-                timeout = 50
-                while timeout > 0:
-                    try:
-                        swift_con.get_container(container, limit=1)
-                        logging.debug(
-                            "newly created container %s exists now", container
-                        )
-                        break
-                    except swiftclient.exceptions.ClientException:
-                        logging.debug(
-                            "newly created container %s does not exist yet, continuing poll",
-                            container,
-                        )
-                        amqp_con.sleep(1)
-                        timeout -= 1
-                else:
-                    logging.error(
-                        "timed out waiting for newly created container %s",
-                        container,
-                    )
-                    sys.exit(1)
-
-            for f in os.listdir(out_dir):
-                amqp_con.process_data_events()
-                path = os.path.join(out_dir, f)
-                with open(path, "rb") as fd:
-                    if path.endswith("log.gz"):
-                        content_type = "text/plain; charset=UTF-8"
-                        headers = {"Content-Encoding": "gzip"}
-                    else:
-                        content_type = None
-                        headers = None
-
-                    sleep_time = 10
-                    for retry in reversed(range(5)):
-                        try:
-                            fd.seek(0)
-                            swift_con.put_object(
-                                container,
-                                os.path.join(swift_dir, f),
-                                fd,
-                                content_type=content_type,
-                                headers=headers,
-                                content_length=os.path.getsize(path),
-                            )
-                            break
-                        except Exception as e:
-                            if retry > 0:
-                                logging.info(
-                                    f"Failed to upload {path} to swift ({str(e)}), retrying in {sleep_time} seconds..."
-                                )
-                                amqp_con.sleep(sleep_time)
-                                sleep_time *= 2
-                                continue
-
-                            raise
-
-            swift_con.close()
+            read_acl = f"*:{params['swiftuser']}" if private else ".rlistings,.r:*"
+            upload = start_background(
+                upload_results, out_dir, container, swift_dir, read_acl
+            )
+            # The upload runs in its own thread, and we wait for whichever ends
+            # first:
+            # - the upload: carry on, or re-raise its exception;
+            # - TC, e.g. on a missed heartbeat: give up right away. The broker
+            #   requeues the request, and our delivery tag is useless on any
+            #   other connection, so finishing the upload would be wasted.
+            # On timeout, TimeoutError is raised, but the upload thread can't
+            # be killed: it keeps going until the process exits, and may fail
+            # once the finally below removes work_dir. Nothing gets published
+            # nor acked, the worker exits with an error, and the broker
+            # requeues the request for another worker. As on any upload
+            # failure, objects already uploaded under swift_dir stay in Swift.
+            amqp.wait_unless_disconnected(
+                upload, SWIFT_UPLOAD_TIMEOUT, "uploading results to Swift"
+            )
     finally:
         if swift_upload:
             shutil.rmtree(work_dir, ignore_errors=True)
         else:
             logging.info("Keeping results in %s", work_dir)
 
-    complete_amqp = amqp_con.channel()
+    complete_amqp = amqp.call(amqp.connection.channel)
     # Wait for broker confirmation so a lost publish raises instead of
     # silently dropping the result.
-    complete_amqp.confirm_delivery()
-    complete_amqp.exchange_declare(
+    amqp.call(complete_amqp.confirm_delivery)
+    amqp.call(
+        complete_amqp.exchange_declare,
         exchange=complete_exchange_name,
         exchange_type="fanout",
         durable=True,
@@ -917,7 +1055,8 @@ def request(channel, method, properties, body):
             ),
         }
     )
-    complete_amqp.basic_publish(
+    amqp.call(
+        complete_amqp.basic_publish,
         exchange=complete_exchange_name,
         routing_key="",
         body=complete_msg,
@@ -926,44 +1065,37 @@ def request(channel, method, properties, body):
             delivery_mode=pika.spec.PERSISTENT_DELIVERY_MODE,
         ),
     )
-    complete_amqp.close()
+    amqp.call(complete_amqp.close)
 
     logging.info("Acknowledging request for %s", pkgname)
-    channel.basic_ack(delivery_tag=method.delivery_tag)
-
-    running_test = False
+    amqp.call(channel.basic_ack, delivery_tag=method.delivery_tag)
 
     if not dont_run and code not in NORMAL_RESULT_CODES:
         logging.error("autopkgtest exited with status %s", code)
         sys.exit(1)
 
 
-def amqp_connect(cfg):
-    """Connect to AMQP host using given configuration.
-
-    Connect `request` to queues for all configured releases and
-    architectures.
-    """
-    global amqp_con
+def amqp_connect():
+    """Connect to the AMQP host."""
     logging.info("Connecting to AMQP server %s", os.environ["RABBIT_HOST"])
-    amqp_con = pika.BlockingConnection(
+    return pika.BlockingConnection(
         parameters=pika.ConnectionParameters(
             host=os.environ["RABBIT_HOST"],
             credentials=pika.PlainCredentials(
                 username=os.environ["RABBIT_USER"],
                 password=os.environ["RABBIT_PASSWORD"],
             ),
-            # Use a generous timeout because pika cannot send heartbeats during
-            # blocking operations like swift uploads or subprocess commands.
-            heartbeat=900,
+            heartbeat=AMQP_HEARTBEAT,
+            blocked_connection_timeout=AMQP_HEARTBEAT,
         ),
     )
-    return amqp_con
 
 
 def amqp_queues_channel():
     """Create channel for consuming the queues."""
-    channel = amqp_con.channel()
+    # This runs in TC through amqp.call(), so it can use the connection and the
+    # channel directly.
+    channel = amqp.connection.channel()
     channel.confirm_delivery()
 
     # avoids greedy grabbing of the entire queue while being too busy
@@ -1029,7 +1161,7 @@ def probe_lxd_remote(remote):
 
 
 def main():
-    global cfg, args, swift_creds, swift_upload, debug
+    global amqp, cfg, args, swift_creds, swift_upload, debug
 
     args = parse_args()
 
@@ -1105,36 +1237,37 @@ def main():
         swiftclient.Connection(**swift_creds).close()
 
     # connect to AMQP queues
-    amqp_connect(cfg)
-    channel, queues = amqp_queues_channel()
+    amqp = AmqpWorker()
+    channel, queues = amqp.call(amqp_queues_channel)
 
     # process queues forever
     logging.info("Waiting for and processing AMQP requests")
     empty_polls = 0
-    try:
-        for q in itertools.cycle(queues):
+    for q in itertools.cycle(queues):
+        if exit_requested is not None:
+            break
+        method, properties, body = amqp.call(channel.basic_get, q)
+        if exit_requested is not None:
+            break
+        if method:
+            remote_responsive = probe_lxd_remote(remote)
             if exit_requested is not None:
                 break
-            method, properties, body = channel.basic_get(q)
-            if method:
-                remote_responsive = probe_lxd_remote(remote)
-                if exit_requested is not None:
-                    break
-                if not remote_responsive:
-                    channel.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
-                    sys.exit(1)
-                request(channel, method, properties, body)
-                empty_polls = 0
-            else:
-                empty_polls += 1
-            if exit_requested is not None:
-                break
-            # Only delay polls after a full round of empty queues.
-            if empty_polls >= len(queues):
-                time.sleep(2)
-    except OSError:
-        if exit_requested is None:
-            raise
+            if not remote_responsive:
+                amqp.call(
+                    channel.basic_nack, delivery_tag=method.delivery_tag, requeue=True
+                )
+                sys.exit(1)
+            request(channel, method, properties, body)
+            empty_polls = 0
+        else:
+            empty_polls += 1
+        if exit_requested is not None:
+            break
+        # Only delay polls after a full round of empty queues.
+        if empty_polls >= len(queues):
+            time.sleep(2)
+    amqp.call(amqp.connection.close)
 
 
 if __name__ == "__main__":
