@@ -79,7 +79,7 @@ def main():
     status_ch.exchange_declare(EXCHANGE_NAME, "fanout")
     status_ch.queue_declare(QUEUE_NAME, durable=False, auto_delete=True)
     status_ch.queue_bind(QUEUE_NAME, EXCHANGE_NAME, QUEUE_NAME)
-    status_ch.basic_consume(QUEUE_NAME, info_writer.process_message)
+    status_ch.basic_consume(QUEUE_NAME, info_writer.process_message, auto_ack=True)
 
     status_ch.start_consuming()
 
